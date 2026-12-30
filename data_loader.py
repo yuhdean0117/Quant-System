@@ -170,33 +170,34 @@ def fetch_price_history(
         except Exception:
             pass
 
-    # 使用 period=f"{safe_years}y" 由伺服器端計算起訖日，不受本機系統日期偏移影響
+    # 使用執行緒安全的 yf.Ticker().history()（避免 yf.download 併發共用全域 _DFS 導致偶發空表）
+    # 第一輪依序嘗試 .TW / .TWO，若因瞬斷皆無資料則停 0.4 秒自動重試第二輪
     period_str = f"{safe_years}y"
-    for suffix, market_tag in preferred_order:
-        ticker = f"{code}{suffix}"
-        try:
-            raw = yf.download(
-                ticker,
-                period=period_str,
-                auto_adjust=True,
-                actions=False,
-                progress=False,
-                threads=False,
-                timeout=12,
-            )
-            cleaned = clean_ohlcv_dataframe(raw)
-            if len(cleaned) >= 15:
-                try:
-                    cleaned.to_csv(cache_file, encoding="utf-8")
-                    meta_file.write_text(
-                        json.dumps({"code": code, "market": market_tag, "updated": _today_tag()}),
-                        encoding="utf-8",
-                    )
-                except Exception:
-                    pass
-                return cleaned, market_tag
-        except Exception:
-            continue
+    for attempt in range(2):
+        for suffix, market_tag in preferred_order:
+            ticker = f"{code}{suffix}"
+            try:
+                raw = yf.Ticker(ticker).history(
+                    period=period_str,
+                    auto_adjust=True,
+                    actions=False,
+                    timeout=12,
+                )
+                cleaned = clean_ohlcv_dataframe(raw)
+                if len(cleaned) >= 15:
+                    try:
+                        cleaned.to_csv(cache_file, encoding="utf-8")
+                        meta_file.write_text(
+                            json.dumps({"code": code, "market": market_tag, "updated": _today_tag()}),
+                            encoding="utf-8",
+                        )
+                    except Exception:
+                        pass
+                    return cleaned, market_tag
+            except Exception:
+                continue
+        if attempt == 0:
+            time.sleep(0.4)
 
     # 離線或限流備援：載入最近一份舊快取
     old_files = sorted(cache_root.glob(f"{code}_*.csv"), reverse=True)

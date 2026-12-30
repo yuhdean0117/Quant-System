@@ -48,7 +48,7 @@ def scan_watchlist(
     progress_cb: Callable[[int, int, str], None] | None = None,
     custom_price_map: dict[str, pd.DataFrame] | None = None,
     failed_out: list[str] | None = None,
-    max_workers: int = 4,
+    max_workers: int = 3,
 ) -> pd.DataFrame:
     """掃描指定台股／ETF 清單並輸出依綜合分數排序之結構化選股報表。
 

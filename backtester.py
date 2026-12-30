@@ -1,0 +1,395 @@
+"""台股無未來函數事件回測引擎與參數最佳化模組（backtester）。
+
+核心嚴謹性設計：
+1. 杜絕未來函數（No Look-ahead Bias）：
+   - T 日收盤後依 T 日指標產生買進／賣出訊號（signal[t]）。
+   - 實際撮合於 T+1 日開盤價（Open[t+1]）執行，並加上單邊滑價（slippage_bps）。
+2. 台股真實成本與稅制：
+   - 買進與賣出皆計入券商手續費：max(最低手續費, floor(成交金額 × 0.1425% × 折讓))。
+   - 賣出依標的白名單規則自動區分證交稅：一般股票 0.3%、ETF（00 開頭）0.1%。
+   - 預設以整張（1,000 股）或零股（1 股）下單，嚴格受可用現金約束。
+3. 真實風控出場模型：
+   - 支援固定停損（Stop Loss %）、固定停利（Take Profit %）與移動停利（Trailing Stop %）。
+   - 若當日跳空開盤直接跌破停損價，依較不利之開盤價成交，絕不以理想價美化回測。
+4. 完整績效輸出：
+   - 總報酬率、年化報酬率（CAGR）、最大回撤（MDD）、夏普比率（Sharpe）、勝率、
+     平均賺賠比、獲利因子（Profit Factor）、同期買進持有（Buy & Hold）對照、淨值曲線與逐筆交易明細。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from config import CostConfig
+from strategy_engine import IndicatorParams, compute_indicators, generate_strategy_signals
+
+
+@dataclass(frozen=True)
+class BacktestConfig:
+    """回測資金、部位與風控參數。"""
+
+    initial_capital: float = 1_000_000.0
+    position_ratio: float = 0.95        # 單筆投入可用現金比例
+    lot_size: int = 1000                # 下單單位（1000=整張, 1=零股）
+    auto_odd_lot_fallback: bool = True  # 高價股 1 整張超過預算時自動改以零股下單（避免 0 交易）
+    stop_loss_pct: float = 0.08         # 固定停損（0 表示停用）
+    take_profit_pct: float = 0.25       # 固定停利（0 表示停用）
+    trailing_stop_pct: float = 0.10     # 高點回落移動停利（0 表示停用）
+    cooldown_days: int = 3              # 觸發停損後的冷卻交易日（防止隔天立刻追買被巴）
+    cost: CostConfig = CostConfig()
+
+
+@dataclass
+class BacktestResult:
+    """回測完整結果結構。"""
+
+    symbol: str
+    strategy_id: str
+    metrics: dict[str, Any]
+    equity_df: pd.DataFrame
+    trades_df: pd.DataFrame
+
+
+def calc_buy_fee(amount: float, cost: CostConfig) -> float:
+    """計算買進手續費（無條件捨去至整數，並套用最低手續費）。"""
+    raw = math.floor(amount * cost.effective_commission_rate())
+    return float(max(cost.min_commission, raw)) if amount > 0 else 0.0
+
+
+def calc_sell_cost(amount: float, symbol: str, cost: CostConfig) -> tuple[float, float]:
+    """計算賣出手續費與證交稅（依股票 0.3% / ETF 0.1% 自動區分）。"""
+    fee = float(max(cost.min_commission, math.floor(amount * cost.effective_commission_rate()))) if amount > 0 else 0.0
+    tax = float(math.floor(amount * cost.tax_rate_for(symbol))) if amount > 0 else 0.0
+    return fee, tax
+
+
+def run_backtest(
+    ind_df: pd.DataFrame,
+    signals: pd.Series,
+    symbol: str,
+    strategy_id: str = "ma_trend",
+    cfg: BacktestConfig | None = None,
+) -> BacktestResult:
+    """執行嚴格 T+1 開盤成交之歷史回測。"""
+    bc = cfg or BacktestConfig()
+    if ind_df.empty or len(ind_df) < 10:
+        empty_eq = pd.DataFrame(columns=["Date", "Close", "Equity", "Benchmark", "Drawdown"])
+        empty_tr = pd.DataFrame(columns=["進場日", "出場日", "買進價", "賣出價", "股數", "手續費與稅", "淨損益", "報酬率%", "出場原因"])
+        return BacktestResult(symbol, strategy_id, {"error": "歷史資料筆數不足"}, empty_eq, empty_tr)
+
+    df = ind_df.copy()
+    sig = signals.reindex(df.index).fillna(0).astype(int)
+
+    dates = df.index
+    opens = df["Open"].to_numpy(dtype=float)
+    highs = df["High"].to_numpy(dtype=float)
+    lows = df["Low"].to_numpy(dtype=float)
+    closes = df["Close"].to_numpy(dtype=float)
+    sig_vals = sig.to_numpy(dtype=int)
+
+    slip = bc.cost.slippage_bps / 10_000.0
+    cash = float(bc.initial_capital)
+    shares = 0
+    entry_price = 0.0
+    entry_date = None
+    entry_fee_paid = 0.0
+    peak_price_since_entry = 0.0
+
+    # T 日收盤訊號排程到 T+1 日開盤執行（零未來函數！）
+    pending_action = 0  # 1=隔日開盤買進, -1=隔日開盤賣出
+    cooldown_left = 0
+    used_odd_lot_fallback = False
+
+    equities = np.empty(len(df), dtype=float)
+    position_flags = np.zeros(len(df), dtype=int)
+    trades: list[dict[str, Any]] = []
+    total_fees_taxes = 0.0
+
+    for i in range(len(df)):
+        o, h, l, c = opens[i], highs[i], lows[i], closes[i]
+        dt = dates[i]
+
+        # 1) 執行前一日收盤產生的 T+1 開盤委託
+        if pending_action == 1 and shares == 0:
+            exec_buy = o * (1.0 + slip)
+            budget = cash * bc.position_ratio
+            eff_rate = bc.cost.effective_commission_rate()
+            max_shares = int(budget / (exec_buy * (1.0 + eff_rate)))
+            qty = (max_shares // bc.lot_size) * bc.lot_size
+            # 高價股（如台積電 > 950 元）1 整張超過預算時，依設定自動改以零股進場
+            if qty == 0 and bc.lot_size > 1 and bc.auto_odd_lot_fallback and max_shares > 0:
+                qty = max_shares
+                used_odd_lot_fallback = True
+            if qty > 0:
+                amt = qty * exec_buy
+                buy_fee = calc_buy_fee(amt, bc.cost)
+                if amt + buy_fee <= cash:
+                    cash -= amt + buy_fee
+                    shares = qty
+                    entry_price = exec_buy
+                    entry_date = dt
+                    entry_fee_paid = buy_fee
+                    peak_price_since_entry = max(exec_buy, h)
+                    total_fees_taxes += buy_fee
+        elif pending_action == -1 and shares > 0:
+            exec_sell = o * (1.0 - slip)
+            amt = shares * exec_sell
+            sell_fee, sell_tax = calc_sell_cost(amt, symbol, bc.cost)
+            cash += amt - sell_fee - sell_tax
+            total_cost = entry_fee_paid + sell_fee + sell_tax
+            net_pnl = (exec_sell - entry_price) * shares - total_cost
+            ret_pct = (net_pnl / (entry_price * shares + entry_fee_paid)) * 100.0
+            total_fees_taxes += sell_fee + sell_tax
+            trades.append(
+                {
+                    "進場日": entry_date.strftime("%Y-%m-%d") if entry_date is not None else "",
+                    "出場日": dt.strftime("%Y-%m-%d"),
+                    "買進價": round(entry_price, 2),
+                    "賣出價": round(exec_sell, 2),
+                    "股數": int(shares),
+                    "手續費與稅": round(total_cost, 0),
+                    "淨損益": round(net_pnl, 0),
+                    "報酬率%": round(ret_pct, 2),
+                    "出場原因": "策略賣出訊號",
+                }
+            )
+            shares = 0
+            entry_price = 0.0
+            entry_date = None
+            peak_price_since_entry = 0.0
+
+        pending_action = 0
+
+        # 2) 若目前持有部位，檢查當日盤中停損／移動停利／固定停利
+        if shares > 0:
+            peak_price_since_entry = max(peak_price_since_entry, o)
+            exit_reason = None
+            exit_trigger_price = None
+
+            # 固定停損優先檢查（保守假設先觸及停損）
+            if bc.stop_loss_pct > 0:
+                sl_price = entry_price * (1.0 - bc.stop_loss_pct)
+                if o <= sl_price:
+                    exit_reason = "跳空停損"
+                    exit_trigger_price = o
+                elif l <= sl_price:
+                    exit_reason = "觸價停損"
+                    exit_trigger_price = sl_price
+
+            # 移動停利（自進場後最高價回落）
+            if exit_reason is None and bc.trailing_stop_pct > 0:
+                trail_price = peak_price_since_entry * (1.0 - bc.trailing_stop_pct)
+                if o <= trail_price and peak_price_since_entry > entry_price * 1.01:
+                    exit_reason = "跳空移動停利"
+                    exit_trigger_price = o
+                elif l <= trail_price and peak_price_since_entry > entry_price * 1.01:
+                    exit_reason = "移動停利"
+                    exit_trigger_price = trail_price
+
+            # 固定停利
+            if exit_reason is None and bc.take_profit_pct > 0:
+                tp_price = entry_price * (1.0 + bc.take_profit_pct)
+                if o >= tp_price:
+                    exit_reason = "跳空停利"
+                    exit_trigger_price = o
+                elif h >= tp_price:
+                    exit_reason = "達標停利"
+                    exit_trigger_price = tp_price
+
+            if exit_reason is not None and exit_trigger_price is not None:
+                exec_sell = exit_trigger_price * (1.0 - slip)
+                amt = shares * exec_sell
+                sell_fee, sell_tax = calc_sell_cost(amt, symbol, bc.cost)
+                cash += amt - sell_fee - sell_tax
+                total_cost = entry_fee_paid + sell_fee + sell_tax
+                net_pnl = (exec_sell - entry_price) * shares - total_cost
+                ret_pct = (net_pnl / (entry_price * shares + entry_fee_paid)) * 100.0
+                total_fees_taxes += sell_fee + sell_tax
+                trades.append(
+                    {
+                        "進場日": entry_date.strftime("%Y-%m-%d") if entry_date is not None else "",
+                        "出場日": dt.strftime("%Y-%m-%d"),
+                        "買進價": round(entry_price, 2),
+                        "賣出價": round(exec_sell, 2),
+                        "股數": int(shares),
+                        "手續費與稅": round(total_cost, 0),
+                        "淨損益": round(net_pnl, 0),
+                        "報酬率%": round(ret_pct, 2),
+                        "出場原因": exit_reason,
+                    }
+                )
+                shares = 0
+                entry_price = 0.0
+                entry_date = None
+                peak_price_since_entry = 0.0
+                if "停損" in exit_reason and bc.cooldown_days > 0:
+                    cooldown_left = bc.cooldown_days
+            else:
+                peak_price_since_entry = max(peak_price_since_entry, h)
+
+        # 3) 收盤計算當日總權益
+        equities[i] = cash + shares * c
+        position_flags[i] = 1 if shares > 0 else 0
+
+        # 4) 依當日收盤訊號排程明日開盤動作（最後一日不排程）
+        if i < len(df) - 1:
+            if shares == 0 and sig_vals[i] == 1:
+                if cooldown_left > 0:
+                    cooldown_left -= 1
+                else:
+                    pending_action = 1
+            elif shares > 0 and sig_vals[i] == -1:
+                pending_action = -1
+            elif shares == 0 and cooldown_left > 0:
+                cooldown_left -= 1
+
+    # 計算績效統計指標
+    eq_series = pd.Series(equities, index=dates)
+    running_max = eq_series.cummax()
+    dd_series = (eq_series / running_max - 1.0) * 100.0
+
+    # 買進持有基準（以首日收盤價等額投入）
+    bench_series = bc.initial_capital * (df["Close"] / float(closes[0]))
+
+    final_equity = float(equities[-1])
+    total_return_pct = (final_equity / bc.initial_capital - 1.0) * 100.0
+    bh_return_pct = (float(closes[-1]) / float(closes[0]) - 1.0) * 100.0
+
+    days_span = max(1, (dates[-1] - dates[0]).days)
+    years_span = days_span / 365.25
+    cagr_pct = ((final_equity / bc.initial_capital) ** (1.0 / years_span) - 1.0) * 100.0 if final_equity > 0 and years_span > 0.05 else total_return_pct
+    mdd_pct = float(dd_series.min())  # 負值（例如 -14.2%）
+
+    daily_ret = eq_series.pct_change().dropna()
+    sharpe = 0.0
+    if len(daily_ret) > 5 and float(daily_ret.std()) > 1e-12:
+        # 假設台灣無風險年利率約 1.5%
+        rf_daily = 0.015 / 252.0
+        sharpe = float((daily_ret.mean() - rf_daily) / daily_ret.std() * np.sqrt(252.0))
+
+    trades_df = pd.DataFrame(trades)
+    if not trades_df.empty:
+        wins = trades_df[trades_df["淨損益"] > 0]
+        losses = trades_df[trades_df["淨損益"] <= 0]
+        win_rate = len(wins) / len(trades_df) * 100.0
+        avg_win = float(wins["報酬率%"].mean()) if not wins.empty else 0.0
+        avg_loss = float(losses["報酬率%"].mean()) if not losses.empty else 0.0
+        gross_profit = float(wins["淨損益"].sum()) if not wins.empty else 0.0
+        gross_loss = abs(float(losses["淨損益"].sum())) if not losses.empty else 0.0
+        profit_factor = (gross_profit / gross_loss) if gross_loss > 0 else (99.0 if gross_profit > 0 else 0.0)
+    else:
+        win_rate = avg_win = avg_loss = profit_factor = 0.0
+
+    exposure_pct = float(position_flags.mean() * 100.0)
+    tax_rate_pct = bc.cost.tax_rate_for(symbol) * 100.0
+    unrealized_pnl = 0.0
+    unrealized_pct = 0.0
+    if shares > 0 and entry_price > 0:
+        unrealized_pnl = (float(closes[-1]) - entry_price) * shares - entry_fee_paid
+        unrealized_pct = (unrealized_pnl / (entry_price * shares + entry_fee_paid)) * 100.0
+
+    metrics = {
+        "symbol": symbol,
+        "strategy_id": strategy_id,
+        "start_date": dates[0].strftime("%Y-%m-%d"),
+        "end_date": dates[-1].strftime("%Y-%m-%d"),
+        "initial_capital": round(bc.initial_capital, 0),
+        "final_equity": round(final_equity, 0),
+        "total_return_pct": round(total_return_pct, 2),
+        "cagr_pct": round(cagr_pct, 2),
+        "bh_return_pct": round(bh_return_pct, 2),
+        "mdd_pct": round(mdd_pct, 2),
+        "sharpe": round(sharpe, 2),
+        "trade_count": len(trades_df),
+        "win_rate_pct": round(win_rate, 1),
+        "avg_win_pct": round(avg_win, 2),
+        "avg_loss_pct": round(avg_loss, 2),
+        "profit_factor": round(profit_factor, 2),
+        "exposure_pct": round(exposure_pct, 1),
+        "total_fees_taxes": round(total_fees_taxes, 0),
+        "tax_rate_pct": round(tax_rate_pct, 2),
+        "holding_at_end": bool(shares > 0),
+        "unrealized_pnl": round(unrealized_pnl, 0),
+        "unrealized_pct": round(unrealized_pct, 2),
+        "used_odd_lot_fallback": used_odd_lot_fallback,
+    }
+
+    equity_df = pd.DataFrame(
+        {
+            "Date": dates.strftime("%Y-%m-%d"),
+            "Close": np.round(closes, 2),
+            "Equity": np.round(equities, 0),
+            "Benchmark": np.round(bench_series.to_numpy(dtype=float), 0),
+            "Drawdown": np.round(dd_series.to_numpy(dtype=float), 2),
+            "Position": position_flags,
+        }
+    )
+    return BacktestResult(symbol, strategy_id, metrics, equity_df, trades_df)
+
+
+def grid_search_optimize(
+    ohlcv: pd.DataFrame,
+    symbol: str,
+    strategy_id: str,
+    base_cfg: BacktestConfig,
+    stop_losses: list[float] | None = None,
+    take_profits: list[float] | None = None,
+    ma_shorts: list[int] | None = None,
+    ma_mids: list[int] | None = None,
+) -> pd.DataFrame:
+    """策略參數網格掃描最佳化（依夏普比率與年化報酬排序，並註明交易次數以防過擬合）。"""
+    sl_list = stop_losses or [0.05, 0.08, 0.12]
+    tp_list = take_profits or [0.15, 0.25, 0.0]
+    ms_list = ma_shorts or [5, 10]
+    mm_list = ma_mids or [20, 30]
+
+    rows: list[dict[str, Any]] = []
+    for ms in ms_list:
+        for mm in mm_list:
+            if ms >= mm:
+                continue
+            ind = compute_indicators(ohlcv, IndicatorParams(ma_short=ms, ma_mid=mm))
+            sig = generate_strategy_signals(ind, strategy_id=strategy_id)
+            for sl in sl_list:
+                for tp in tp_list:
+                    cfg = BacktestConfig(
+                        initial_capital=base_cfg.initial_capital,
+                        position_ratio=base_cfg.position_ratio,
+                        lot_size=base_cfg.lot_size,
+                        auto_odd_lot_fallback=base_cfg.auto_odd_lot_fallback,
+                        stop_loss_pct=sl,
+                        take_profit_pct=tp,
+                        trailing_stop_pct=base_cfg.trailing_stop_pct,
+                        cooldown_days=base_cfg.cooldown_days,
+                        cost=base_cfg.cost,
+                    )
+                    res = run_backtest(ind, sig, symbol, strategy_id, cfg)
+                    m = res.metrics
+                    if "error" in m:
+                        continue
+                    rows.append(
+                        {
+                            "短均線": ms,
+                            "中均線": mm,
+                            "停損%": f"{sl*100:.0f}%" if sl > 0 else "停用",
+                            "停利%": f"{tp*100:.0f}%" if tp > 0 else "停用",
+                            "總報酬%": m["total_return_pct"],
+                            "年化CAGR%": m["cagr_pct"],
+                            "最大回撤MDD%": m["mdd_pct"],
+                            "夏普Sharpe": m["sharpe"],
+                            "勝率%": m["win_rate_pct"],
+                            "交易次數": m["trade_count"],
+                            "獲利因子": m["profit_factor"],
+                        }
+                    )
+
+    if not rows:
+        return pd.DataFrame()
+    return pd.DataFrame(rows).sort_values(
+        by=["夏普Sharpe", "年化CAGR%"], ascending=[False, False]
+    ).reset_index(drop=True)

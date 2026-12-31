@@ -213,6 +213,54 @@ def fetch_price_history(
     return pd.DataFrame(columns=["Open", "High", "Low", "Close", "Volume"]), "UNKNOWN"
 
 
+def fetch_taiex_history(years: int = 3, force_refresh: bool = False) -> pd.DataFrame:
+    """抓取台灣加權股價指數（^TWII）歷史日線，供大盤多空濾網使用（附本機日快取與舊檔備援）。"""
+    safe_years = max(1, min(10, int(years)))
+    cache_root = _ensure_cache_dir() / "ohlcv"
+    cache_root.mkdir(parents=True, exist_ok=True)
+    cache_file = cache_root / f"TAIEX_{safe_years}y_{_today_tag()}.csv"
+
+    if not force_refresh and cache_file.is_file():
+        try:
+            cached = pd.read_csv(cache_file, index_col="Date", parse_dates=True)
+            cleaned = clean_ohlcv_dataframe(cached)
+            if not cleaned.empty:
+                return cleaned
+        except Exception:
+            pass
+
+    for attempt in range(2):
+        try:
+            raw = yf.Ticker("^TWII").history(
+                period=f"{safe_years}y",
+                auto_adjust=True,
+                actions=False,
+                timeout=12,
+            )
+            cleaned = clean_ohlcv_dataframe(raw)
+            if len(cleaned) >= 20:
+                try:
+                    cleaned.to_csv(cache_file, encoding="utf-8")
+                except Exception:
+                    pass
+                return cleaned
+        except Exception:
+            pass
+        if attempt == 0:
+            time.sleep(0.35)
+
+    old_files = sorted(cache_root.glob("TAIEX_*.csv"), reverse=True)
+    for old_f in old_files:
+        try:
+            cached = pd.read_csv(old_f, index_col="Date", parse_dates=True)
+            cleaned = clean_ohlcv_dataframe(cached)
+            if not cleaned.empty:
+                return cleaned
+        except Exception:
+            continue
+    return pd.DataFrame(columns=["Open", "High", "Low", "Close", "Volume"])
+
+
 # =============================================================================
 # 2. 證交所（TWSE）＋ 櫃買中心（TPEx）基本面（PE / PB / 殖利率）與名稱快照
 # =============================================================================
@@ -402,11 +450,68 @@ def _fetch_t86_single_day(date_str: str) -> tuple[pd.DataFrame, bool]:
         return pd.DataFrame(), True
 
 
+def _fetch_tpex_institutional_latest() -> pd.DataFrame:
+    """抓取櫃買中心（TPEx）最新交易日上櫃股票三大法人買賣超（換算為張數）。"""
+    url = "https://www.tpex.org.tw/openapi/v1/tpex_3insti_daily_trading"
+    try:
+        resp = _HTTP.get(url, timeout=8)
+        resp.raise_for_status()
+        payload = resp.json()
+        if not isinstance(payload, list) or not payload:
+            return pd.DataFrame()
+
+        rows = []
+        for item in payload:
+            if not isinstance(item, dict):
+                continue
+            code = clean_tw_code(
+                item.get("SecuritiesCompanyCode")
+                or item.get("Code")
+                or item.get("代號")
+                or ""
+            )
+            if not code:
+                continue
+
+            # 動態匹配櫃買中心常見欄位名稱（股數換算為張數）
+            def _pick(cands: list[str]) -> float:
+                for k in cands:
+                    if k in item:
+                        v = _parse_float(item.get(k))
+                        if not np.isnan(v):
+                            return v / 1000.0
+                return 0.0
+
+            f_lots = _pick(["ForeignInvestorsDifference", "ForeignInvestorNetBuySell", "ForeignTotalNetBuySell", "外資及陸資(不含外資自營商)-買賣超股數"])
+            t_lots = _pick(["InvestmentTrustDifference", "InvestmentTrustNetBuySell", "投信-買賣超股數"])
+            d_lots = _pick(["DealerDifference", "DealerNetBuySell", "自營商-買賣超股數"])
+            tot_lots = _pick(["TotalDifference", "ThreeInstitutionalInvestorsNetBuySell", "三大法人買賣超股數合計"])
+            if tot_lots == 0.0 and (f_lots != 0.0 or t_lots != 0.0 or d_lots != 0.0):
+                tot_lots = f_lots + t_lots + d_lots
+
+            dt_str = str(item.get("Date") or _today_tag()).strip()
+            rows.append(
+                {
+                    "code": code,
+                    "chip_date": dt_str,
+                    "foreign_lots": round(f_lots, 1),
+                    "trust_lots": round(t_lots, 1),
+                    "inst_total_lots": round(tot_lots, 1),
+                    "inst_5d_lots": round(tot_lots, 1),
+                    "foreign_streak": 1 if f_lots > 0 else 0,
+                    "trust_streak": 1 if t_lots > 0 else 0,
+                }
+            )
+        return pd.DataFrame(rows)
+    except Exception:
+        return pd.DataFrame()
+
+
 def fetch_recent_institutional_chips(
     lookback_trading_days: int = 5,
     force_refresh: bool = False,
 ) -> pd.DataFrame:
-    """回溯最近 N 個交易日三大法人買賣超（含當日彙整快取＋2 次網路異常早退降級）。"""
+    """回溯最近 N 個交易日上市（T86）＋補齊上櫃（TPEx）三大法人買賣超，含當日彙整快取與異常早退。"""
     summary_cache = _ensure_cache_dir() / f"t86_summary_{lookback_trading_days}d_{_today_tag()}.csv"
     if not force_refresh and summary_cache.is_file():
         try:
@@ -426,7 +531,7 @@ def fetch_recent_institutional_chips(
             if net_err:
                 consecutive_net_err += 1
                 if consecutive_net_err >= 2:
-                    break  # 網路異常立即早退，避免卡頓
+                    break
             else:
                 consecutive_net_err = 0
                 if not day_df.empty:
@@ -436,8 +541,51 @@ def fetch_recent_institutional_chips(
         cur -= timedelta(days=1)
         checked += 1
 
-    # 若網路異常抓不到，優先回退讀取舊的彙整快取
-    if not collected:
+    rows = []
+    existing_codes: set[str] = set()
+    if collected:
+        latest = collected[0].set_index("code")
+        all_df = pd.concat(collected, ignore_index=True)
+        sum_5d = all_df.groupby("code")["inst_total_lots"].sum()
+
+        by_day = [d.set_index("code") for d in collected]
+        for code, latest_row in latest.iterrows():
+            f_streak = 0
+            for d in by_day:
+                if code in d.index and float(d.at[code, "foreign_lots"]) > 0:
+                    f_streak += 1
+                else:
+                    break
+            t_streak = 0
+            for d in by_day:
+                if code in d.index and float(d.at[code, "trust_lots"]) > 0:
+                    t_streak += 1
+                else:
+                    break
+            c_str = str(code)
+            existing_codes.add(c_str)
+            rows.append(
+                {
+                    "code": c_str,
+                    "chip_date": str(latest_row["date"]),
+                    "foreign_lots": float(latest_row["foreign_lots"]),
+                    "trust_lots": float(latest_row["trust_lots"]),
+                    "inst_total_lots": float(latest_row["inst_total_lots"]),
+                    "inst_5d_lots": round(float(sum_5d.get(code, 0.0)), 1),
+                    "foreign_streak": f_streak,
+                    "trust_streak": t_streak,
+                }
+            )
+
+    # 補齊上櫃（TPEx）三大法人買賣超
+    tpex_df = _fetch_tpex_institutional_latest()
+    if not tpex_df.empty:
+        for tr in tpex_df.to_dict("records"):
+            if tr["code"] not in existing_codes:
+                rows.append(tr)
+                existing_codes.add(tr["code"])
+
+    if not rows:
         old_summaries = sorted(_ensure_cache_dir().glob("t86_summary_*.csv"), reverse=True)
         for old_f in old_summaries:
             try:
@@ -451,37 +599,6 @@ def fetch_recent_institutional_chips(
             ]
         )
 
-    latest = collected[0].set_index("code")
-    all_df = pd.concat(collected, ignore_index=True)
-    sum_5d = all_df.groupby("code")["inst_total_lots"].sum()
-
-    by_day = [d.set_index("code") for d in collected]
-    rows = []
-    for code, latest_row in latest.iterrows():
-        f_streak = 0
-        for d in by_day:
-            if code in d.index and float(d.at[code, "foreign_lots"]) > 0:
-                f_streak += 1
-            else:
-                break
-        t_streak = 0
-        for d in by_day:
-            if code in d.index and float(d.at[code, "trust_lots"]) > 0:
-                t_streak += 1
-            else:
-                break
-        rows.append(
-            {
-                "code": str(code),
-                "chip_date": str(latest_row["date"]),
-                "foreign_lots": float(latest_row["foreign_lots"]),
-                "trust_lots": float(latest_row["trust_lots"]),
-                "inst_total_lots": float(latest_row["inst_total_lots"]),
-                "inst_5d_lots": round(float(sum_5d.get(code, 0.0)), 1),
-                "foreign_streak": f_streak,
-                "trust_streak": t_streak,
-            }
-        )
     out = pd.DataFrame(rows)
     if not out.empty:
         try:

@@ -12,7 +12,13 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
-from backtester import BacktestConfig, grid_search_optimize, run_backtest
+from backtester import (
+    BacktestConfig,
+    compare_all_strategies,
+    grid_search_optimize,
+    run_backtest,
+    walk_forward_optimize,
+)
 from config import (
     CostConfig,
     FALLBACK_NAMES,
@@ -21,7 +27,7 @@ from config import (
     get_system_version,
     is_etf_symbol,
 )
-from data_loader import fetch_price_history, generate_synthetic_ohlcv
+from data_loader import fetch_price_history, fetch_taiex_history, generate_synthetic_ohlcv
 from scanner import SCAN_PROFILES, dataframe_to_excel_bytes, scan_watchlist
 from strategy_engine import (
     FactorWeights,
@@ -57,12 +63,24 @@ def _cached_price_history(symbol: str, years: int, force_key: int) -> tuple[pd.D
     return fetch_price_history(symbol, years=years, force_refresh=(force_key > 0))
 
 
+@st.cache_data(ttl=1800, show_spinner=False)
+def _cached_taiex_history(years: int, force_key: int) -> pd.DataFrame:
+    _ = force_key
+    return fetch_taiex_history(years=years, force_refresh=(force_key > 0))
+
+
 def _load_symbol_data(symbol: str, years: int, offline_demo: bool, force_key: int) -> tuple[pd.DataFrame, str]:
     if offline_demo:
         seed = sum(ord(ch) for ch in clean_tw_code(symbol)) % 997 + years * 13
         base_p = 45.0 if is_etf_symbol(symbol) else 120.0
         return generate_synthetic_ohlcv(days=years * 245, start_price=base_p, seed=seed), "模擬演練"
     return _cached_price_history(symbol, years, force_key)
+
+
+def _load_taiex_data(years: int, offline_demo: bool, force_key: int) -> pd.DataFrame:
+    if offline_demo:
+        return generate_synthetic_ohlcv(days=years * 245, start_price=21500.0, drift=0.0004, volatility=0.011, seed=888)
+    return _cached_taiex_history(years, force_key)
 
 
 def _build_beginner_backtest_summary(m: dict) -> str:
@@ -501,14 +519,30 @@ with tab_bt:
                 kd_buy = f4.slider("KD 低檔買進門檻", 15, 55, 35, 5)
                 cd_days = f5.number_input("停損冷卻日", min_value=0, max_value=15, value=3, step=1)
 
-        if st.button("執行歷史策略回測", type="primary", icon=":material/play_arrow:"):
+        flt1, flt2 = st.columns(2)
+        use_mkt_filter = flt1.checkbox(
+            "🛡️ 啟用大盤多空濾網（台灣加權指數站上季線才買進）",
+            value=False,
+            key="bt_mkt_filter",
+        )
+        enforce_limits = flt2.checkbox(
+            "🔒 台股 10% 漲跌停寫實撮合（鎖漲停買不到／鎖跌停延後賣）",
+            value=True,
+            key="bt_limits",
+        )
+
+        act1, act2 = st.columns(2)
+        run_single_bt = act1.button("執行歷史策略回測", type="primary", icon=":material/play_arrow:", width="stretch")
+        run_pk_bt = act2.button("一鍵 5 大策略橫向 PK 擂台", type="secondary", icon=":material/compare_arrows:", width="stretch")
+
+        if run_single_bt or run_pk_bt:
             with st.spinner(f"正在載入 {bt_symbol} 還原日線並執行 T+1 真實模擬回測..."):
                 ohlcv, mkt = _load_symbol_data(bt_symbol, int(bt_years), offline_demo, st.session_state["quant_refresh_counter"])
+                taiex_df = _load_taiex_data(int(bt_years), offline_demo, st.session_state["quant_refresh_counter"]) if use_mkt_filter else None
                 if ohlcv.empty:
                     st.error(f"無法取得 {bt_symbol} 的歷史資料，請確認代號或開啟離線演練模式。", title="資料載入失敗")
                 else:
                     ind = compute_indicators(ohlcv, IndicatorParams(ma_short=int(ma_s), ma_mid=int(ma_m), ma_long=int(ma_l)))
-                    sig = generate_strategy_signals(ind, strategy_id=bt_strategy, kd_buy_th=float(kd_buy), vol_ratio_th=float(vol_th))
                     bt_cfg = BacktestConfig(
                         initial_capital=float(bt_capital),
                         lot_size=int(lot_unit),
@@ -516,10 +550,73 @@ with tab_bt:
                         take_profit_pct=tp_pct,
                         trailing_stop_pct=tr_pct,
                         cooldown_days=int(cd_days),
+                        enforce_price_limits=bool(enforce_limits),
+                        use_market_filter=bool(use_mkt_filter),
                         cost=cost_cfg,
                     )
-                    res = run_backtest(ind, sig, symbol=bt_symbol, strategy_id=bt_strategy, cfg=bt_cfg)
-                    st.session_state["last_bt_bundle"] = (res, ind, mkt)
+                    if run_single_bt:
+                        sig = generate_strategy_signals(ind, strategy_id=bt_strategy, kd_buy_th=float(kd_buy), vol_ratio_th=float(vol_th))
+                        res = run_backtest(ind, sig, symbol=bt_symbol, strategy_id=bt_strategy, cfg=bt_cfg, market_df=taiex_df)
+                        st.session_state["last_bt_bundle"] = (res, ind, mkt)
+                    if run_pk_bt:
+                        pk_df = compare_all_strategies(
+                            ind, symbol=bt_symbol, cfg=bt_cfg, market_df=taiex_df,
+                            kd_buy_th=float(kd_buy), vol_ratio_th=float(vol_th),
+                        )
+                        st.session_state["last_pk_bundle"] = (pk_df, bt_symbol, mkt)
+
+        pk_bundle = st.session_state.get("last_pk_bundle")
+        if pk_bundle is not None:
+            pk_df, pk_sym, pk_mkt = pk_bundle
+            if isinstance(pk_df, pd.DataFrame) and not pk_df.empty:
+                st.subheader(f"⚔️ 5 大策略橫向 PK 擂台：{pk_sym} {FALLBACK_NAMES.get(pk_sym, '')}（{pk_mkt}）", anchor=False)
+                strat_only = pk_df[pk_df["策略代號"] != "buy_hold"]
+                if not strat_only.empty:
+                    champ = strat_only.iloc[0]
+                    st.success(
+                        f"這檔標的歷史 CP 值最高策略為：**{champ['策略名稱']}**（總報酬 **{champ['總報酬%']:+.2f}%**、年化 **{champ['年化CAGR%']:+.2f}%**、最大回撤 **{champ['最大回撤MDD%']:.2f}%**、交易 {int(champ['交易次數'])} 次）。",
+                        title="🏆 本場 PK 冠軍策略",
+                        icon=":material/emoji_events:",
+                    )
+                pk_cols = (
+                    ["策略名稱", "總報酬%", "年化CAGR%", "最大回撤MDD%", "勝率%", "交易次數"]
+                    if is_beginner
+                    else ["策略名稱", "總報酬%", "年化CAGR%", "最大回撤MDD%", "夏普Sharpe", "勝率%", "交易次數", "獲利因子", "持有時間%"]
+                )
+                st.dataframe(
+                    pk_df[pk_cols],
+                    hide_index=True,
+                    width="stretch",
+                    alt="單檔標的五大策略與買進持有績效橫向比較表",
+                    column_config={
+                        "總報酬%": st.column_config.NumberColumn("總報酬%", format="%+.2f%%"),
+                        "年化CAGR%": st.column_config.NumberColumn("平均年報酬%" if is_beginner else "年化CAGR%", format="%+.2f%%"),
+                        "最大回撤MDD%": st.column_config.NumberColumn("最慘套牢%" if is_beginner else "最大回撤MDD%", format="%.2f%%"),
+                        "勝率%": st.column_config.NumberColumn("勝率%", format="%.1f%%"),
+                    },
+                )
+                pk_chart_df = pk_df[["策略名稱", "總報酬%"]].copy()
+                pk_chart_df["簡稱"] = pk_chart_df["策略名稱"].str.slice(0, 14)
+                st.echarts_chart(
+                    {
+                        "tooltip": {"trigger": "axis", "axisPointer": {"type": "shadow"}},
+                        "grid": {"left": 150, "right": 35, "top": 18, "bottom": 25},
+                        "dataset": {"source": pk_chart_df.iloc[::-1][["簡稱", "總報酬%"]]},
+                        "xAxis": {"type": "value"},
+                        "yAxis": {"type": "category"},
+                        "series": [
+                            {
+                                "type": "bar",
+                                "name": "總報酬%",
+                                "encode": {"x": "總報酬%", "y": "簡稱"},
+                                "label": {"show": True, "position": "right", "formatter": "{@[1]}%"},
+                            }
+                        ],
+                    },
+                    height=260,
+                    alt="五大策略與買進持有總報酬率橫條比較圖",
+                )
+                st.divider()
 
         bundle = st.session_state.get("last_bt_bundle")
         if bundle is not None:
@@ -528,10 +625,18 @@ with tab_bt:
             if "error" in m:
                 st.error(m["error"], title="回測無法完成")
             else:
+                extra_notes = []
+                if m.get("market_filter_active"):
+                    extra_notes.append("🛡️ 已啟用大盤季線濾網")
+                if m.get("blocked_limit_up", 0) > 0:
+                    extra_notes.append(f"鎖漲停買不到 {m['blocked_limit_up']} 次")
+                if m.get("delayed_limit_down", 0) > 0:
+                    extra_notes.append(f"鎖跌停延後賣 {m['delayed_limit_down']} 次")
+                note_suffix = ("｜" + "・".join(extra_notes)) if extra_notes else ""
                 st.caption(
                     f"標的：**{m['symbol']} {FALLBACK_NAMES.get(m['symbol'], '')}**（{mkt}）｜"
                     f"模擬期間：{m['start_date']} ～ {m['end_date']}｜"
-                    f"證交稅率：{m['tax_rate_pct']:.2f}%｜已扣手續費與稅：{m['total_fees_taxes']:,.0f} 元"
+                    f"證交稅率：{m['tax_rate_pct']:.2f}%｜已扣手續費與稅：{m['total_fees_taxes']:,.0f} 元{note_suffix}"
                 )
                 if m.get("used_odd_lot_fallback"):
                     st.info("因標的股價高於單張預算，系統已自動改以零股計算（避免因買不起整張而出現 0 交易）。", title="高價股零股自動降級", icon=":material/info:")
@@ -603,9 +708,41 @@ with tab_bt:
                 for col in ["Close", "MA_S", "MA_M", "MA_L", "BB_Upper", "BB_Lower", "K", "D"]:
                     chart_df[col] = chart_df[col].round(2)
 
-                st.subheader("股價與均線走勢圖" if is_beginner else "還原股價、均線、布林通道與台版 KD（9, 3, 3）", anchor=False)
+                st.subheader("股價、均線與買賣點標記（🟢買進 / 🔴賣出）" if is_beginner else "還原股價、均線、布林通道與買賣訊號標記", anchor=False)
+                mark_points: list[dict] = []
+                if not res.trades_df.empty:
+                    for tr in res.trades_df.itertuples(index=False):
+                        mark_points.append(
+                            {
+                                "name": "買進",
+                                "coord": [str(tr.進場日), float(tr.買進價)],
+                                "value": "買",
+                                "symbolSize": 34,
+                                "itemStyle": {"color": "#16a34a"},
+                            }
+                        )
+                        mark_points.append(
+                            {
+                                "name": str(tr.出場原因),
+                                "coord": [str(tr.出場日), float(tr.賣出價)],
+                                "value": "賣",
+                                "symbolSize": 34,
+                                "itemStyle": {"color": "#dc2626"},
+                            }
+                        )
+
+                close_series: dict = {
+                    "type": "line",
+                    "name": "還原收盤價",
+                    "showSymbol": False,
+                    "lineStyle": {"width": 2.2},
+                    "encode": {"x": "DateStr", "y": "Close"},
+                }
+                if mark_points:
+                    close_series["markPoint"] = {"data": mark_points, "label": {"color": "#ffffff", "fontSize": 11}}
+
                 price_series = [
-                    {"type": "line", "name": "還原收盤價", "showSymbol": False, "lineStyle": {"width": 2.2}, "encode": {"x": "DateStr", "y": "Close"}},
+                    close_series,
                     {"type": "line", "name": "週線 (短均)" if is_beginner else "短均線", "showSymbol": False, "lineStyle": {"width": 1.3}, "encode": {"x": "DateStr", "y": "MA_S"}},
                     {"type": "line", "name": "月線 (中均)" if is_beginner else "中均線", "showSymbol": False, "lineStyle": {"width": 1.5}, "encode": {"x": "DateStr", "y": "MA_M"}},
                     {"type": "line", "name": "季線 (長均)" if is_beginner else "長均線", "showSymbol": False, "lineStyle": {"width": 1.5}, "encode": {"x": "DateStr", "y": "MA_L"}},
@@ -622,14 +759,14 @@ with tab_bt:
                     {
                         "tooltip": {"trigger": "axis"},
                         "legend": {"top": 0},
-                        "dataZoom": [{"type": "inside", "start": 50}, {"type": "slider", "height": 20, "start": 50}],
+                        "dataZoom": [{"type": "inside", "start": 0}, {"type": "slider", "height": 20, "start": 0}],
                         "dataset": {"source": chart_df[["DateStr", "Close", "MA_S", "MA_M", "MA_L", "BB_Upper", "BB_Lower"]]},
                         "xAxis": {"type": "category"},
                         "yAxis": {"type": "value", "scale": True},
                         "series": price_series,
                     },
-                    height=330,
-                    alt="標的還原收盤價與均線技術走勢圖",
+                    height=350,
+                    alt="標的還原收盤價、均線與買進賣出箭頭標記技術走勢圖",
                 )
 
                 if not is_beginner:
@@ -750,23 +887,31 @@ with tab_etf:
 
 
 # =============================================================================
-# 分頁 4：策略參數網格最佳化
+# 分頁 4：策略參數最佳化與 70/30 樣本外盲測驗收
 # =============================================================================
 with tab_opt:
     if tab_opt.open:
         if is_beginner:
             st.info(
-                "這個分頁會讓電腦自動幫你測試 **36 種不同「均線＋停損＋停利」組合**，幫你看看這檔股票適合設幾 % 停損停利。"
-                "挑選原則：**不要只看第一名，如果前 10 名多數都能賺錢且交易次數至少 5 次以上，這套規則才夠穩健！**",
-                title="🌱 初學者看懂參數測試",
+                "預設採用**「前 70% 找最佳參數 → 後 30% 沒看過的資料盲測」**：就像先拿舊考卷練習、再拿新考卷考試，"
+                "如果新考卷也能顯示 **✅ 樣本外通過**，這組參數才真的夠穩健！",
+                title="🌱 初學者看懂 70/30 盲測防作弊",
                 icon=":material/school:",
             )
         else:
             st.warning(
-                "參數最佳化僅供探索策略對參數的敏感度（穩健性），切勿只挑選交易次數過少（例如 < 5 筆）的極端參數，以免落入過度擬合（Overfitting）。",
-                title="量化防過擬合提醒",
+                "建議優先使用 **70/30 樣本外盲測（Walk-Forward）** 檢驗參數穩健性；若訓練期高報酬但盲測期轉虧，代表該組參數存在過度擬合（Overfitting）。",
+                title="量化樣本外防過擬合驗證",
                 icon=":material/warning:",
             )
+
+        opt_mode = st.segmented_control(
+            "驗證模式",
+            options=["🧪 70/30 樣本外盲測（推薦）", "📊 全期間 36 組網格掃描"],
+            default="🧪 70/30 樣本外盲測（推薦）",
+            required=True,
+            key="opt_mode_ctrl",
+        )
 
         oc1, oc2, oc3 = st.columns([1.2, 2.2, 1.0], vertical_alignment="bottom")
         opt_sym = clean_tw_code(oc1.text_input("測試標的代號", value="0050", key="opt_sym"))
@@ -778,37 +923,69 @@ with tab_opt:
             key="opt_strat",
         )
         opt_years = oc3.selectbox("歷史年數", options=[2, 3, 5], index=1, format_func=lambda y: f"{y} 年", key="opt_yr")
+        opt_mkt_filter = st.checkbox("同時套用 🛡️ 大盤季線多空濾網", value=False, key="opt_mkt_flt")
 
-        if st.button("執行參數網格掃描（36 組組合）", type="primary", icon=":material/tune:"):
-            with st.spinner(f"正在對 {opt_sym} 執行 36 組均線與停損停利參數掃描..."):
+        if st.button("執行參數掃描與盲測驗收", type="primary", icon=":material/tune:"):
+            with st.spinner(f"正在對 {opt_sym} 執行參數掃描與驗證..."):
                 ohlcv, _ = _load_symbol_data(opt_sym, int(opt_years), offline_demo, st.session_state["quant_refresh_counter"])
+                taiex_df = _load_taiex_data(int(opt_years), offline_demo, st.session_state["quant_refresh_counter"]) if opt_mkt_filter else None
                 if ohlcv.empty:
                     st.error(f"無法載入 {opt_sym} 歷史資料。", title="資料載入失敗")
                 else:
-                    res_grid = grid_search_optimize(
-                        ohlcv=ohlcv,
-                        symbol=opt_sym,
-                        strategy_id=opt_strat,
-                        base_cfg=BacktestConfig(cost=cost_cfg),
-                        stop_losses=[0.05, 0.08, 0.12],
-                        take_profits=[0.15, 0.25, 0.0],
-                        ma_shorts=[5, 10],
-                        ma_mids=[20, 30],
-                    )
-                    st.session_state["last_opt_df"] = res_grid
+                    base_bt = BacktestConfig(cost=cost_cfg, use_market_filter=bool(opt_mkt_filter))
+                    if opt_mode.startswith("🧪"):
+                        wf_df, wf_meta = walk_forward_optimize(
+                            ohlcv=ohlcv,
+                            symbol=opt_sym,
+                            strategy_id=opt_strat,
+                            base_cfg=base_bt,
+                            train_ratio=0.70,
+                            market_df=taiex_df,
+                        )
+                        st.session_state["last_opt_payload"] = ("wf", wf_df, wf_meta)
+                    else:
+                        res_grid = grid_search_optimize(
+                            ohlcv=ohlcv,
+                            symbol=opt_sym,
+                            strategy_id=opt_strat,
+                            base_cfg=base_bt,
+                            market_df=taiex_df,
+                        )
+                        st.session_state["last_opt_payload"] = ("grid", res_grid, {})
 
-        opt_df = st.session_state.get("last_opt_df")
-        if isinstance(opt_df, pd.DataFrame) and not opt_df.empty:
-            show_opt = opt_df[["短均線", "中均線", "停損%", "停利%", "總報酬%", "年化CAGR%", "最大回撤MDD%", "勝率%", "交易次數"]] if is_beginner else opt_df
-            st.dataframe(
-                show_opt,
-                hide_index=True,
-                width="stretch",
-                alt="策略參數網格最佳化績效排行榜",
-                column_config={
-                    "總報酬%": st.column_config.NumberColumn("總報酬%", format="%+.2f%%"),
-                    "年化CAGR%": st.column_config.NumberColumn("平均年報酬%" if is_beginner else "年化CAGR%", format="%+.2f%%"),
-                    "最大回撤MDD%": st.column_config.NumberColumn("最慘套牢%" if is_beginner else "最大回撤MDD%", format="%.2f%%"),
-                    "勝率%": st.column_config.NumberColumn("勝率%", format="%.1f%%"),
-                },
-            )
+        opt_payload = st.session_state.get("last_opt_payload")
+        if opt_payload is not None:
+            mode_tag, opt_df, opt_meta = opt_payload
+            if "error" in opt_meta:
+                st.error(opt_meta["error"], title="驗證無法完成")
+            elif isinstance(opt_df, pd.DataFrame) and not opt_df.empty:
+                if mode_tag == "wf":
+                    st.caption(
+                        f"📚 **前 70% 訓練期**：{opt_meta.get('train_range', '')} ｜ "
+                        f"🧪 **後 30% 樣本外盲測期**：{opt_meta.get('test_range', '')}"
+                    )
+                    st.dataframe(
+                        opt_df,
+                        hide_index=True,
+                        width="stretch",
+                        alt="前70%訓練期與後30%樣本外盲測參數驗證排行榜",
+                        column_config={
+                            "訓練期年化%": st.column_config.NumberColumn("訓練期年化%", format="%+.2f%%"),
+                            "盲測期總報酬%": st.column_config.NumberColumn("盲測期總報酬%", format="%+.2f%%"),
+                            "盲測期MDD%": st.column_config.NumberColumn("盲測期MDD%", format="%.2f%%"),
+                        },
+                    )
+                else:
+                    show_opt = opt_df[["短均線", "中均線", "停損%", "停利%", "總報酬%", "年化CAGR%", "最大回撤MDD%", "勝率%", "交易次數"]] if is_beginner else opt_df
+                    st.dataframe(
+                        show_opt,
+                        hide_index=True,
+                        width="stretch",
+                        alt="策略參數網格最佳化績效排行榜",
+                        column_config={
+                            "總報酬%": st.column_config.NumberColumn("總報酬%", format="%+.2f%%"),
+                            "年化CAGR%": st.column_config.NumberColumn("平均年報酬%" if is_beginner else "年化CAGR%", format="%+.2f%%"),
+                            "最大回撤MDD%": st.column_config.NumberColumn("最慘套牢%" if is_beginner else "最大回撤MDD%", format="%.2f%%"),
+                            "勝率%": st.column_config.NumberColumn("勝率%", format="%.1f%%"),
+                        },
+                    )

@@ -18,7 +18,15 @@ import numpy as np
 import openpyxl
 import pandas as pd
 
-from backtester import BacktestConfig, calc_buy_fee, calc_sell_cost, grid_search_optimize, run_backtest
+from backtester import (
+    BacktestConfig,
+    calc_buy_fee,
+    calc_sell_cost,
+    compare_all_strategies,
+    grid_search_optimize,
+    run_backtest,
+    walk_forward_optimize,
+)
 import cli_runner
 from config import CostConfig, is_etf_symbol
 from data_loader import clean_ohlcv_dataframe, generate_synthetic_ohlcv
@@ -215,6 +223,79 @@ def test_scanner_failed_tracking_and_cli_offline() -> None:
     print("[PASS] test_scanner_failed_tracking_and_cli_offline")
 
 
+def test_price_limits_and_market_filter() -> None:
+    dates = pd.bdate_range("2025-04-01", periods=10)
+    # Day 2 開盤鎖漲停 (+9.9%) -> 買不到；Day 4 正常進場；Day 6 一字鎖跌停 (-9.9%, O==L) -> 延後至 Day 7 才賣出
+    df = pd.DataFrame(
+        {
+            "Open":  [100.0, 100.0, 109.9, 105.0, 104.0, 104.0,  93.7,  92.0,  93.0,  94.0],
+            "High":  [101.0, 101.0, 109.9, 106.0, 105.0, 105.0,  93.7,  93.0,  94.0,  95.0],
+            "Low":   [ 99.0,  99.0, 109.9, 104.0, 103.0, 103.0,  93.7,  91.0,  92.0,  93.0],
+            "Close": [100.0, 100.0, 109.9, 105.0, 104.0, 104.0,  93.7,  92.5,  93.5,  94.5],
+            "Volume":[1e6] * 10,
+        },
+        index=dates,
+    )
+    sig = pd.Series(0, index=dates, dtype=int)
+    sig.iloc[1] = 1   # Day 2 鎖漲停 -> 被擋下
+    sig.iloc[3] = 1   # Day 4 正常買進 104
+    sig.iloc[5] = -1  # Day 6 鎖跌停 -> 延後至 Day 7 開盤 92 賣出
+    cfg = BacktestConfig(
+        initial_capital=1_000_000.0,
+        stop_loss_pct=0.0,
+        take_profit_pct=0.0,
+        trailing_stop_pct=0.0,
+        enforce_price_limits=True,
+        cost=CostConfig(commission_discount=0.28, slippage_bps=0.0),
+    )
+    res = run_backtest(df, sig, symbol="2330", strategy_id="ma_trend", cfg=cfg)
+    assert res.metrics["blocked_limit_up"] == 1
+    assert res.metrics["delayed_limit_down"] >= 1
+    assert len(res.trades_df) == 1
+    assert res.trades_df.iloc[0]["進場日"] == dates[4].strftime("%Y-%m-%d")
+    assert res.trades_df.iloc[0]["出場日"] == dates[7].strftime("%Y-%m-%d")
+
+    # 測試大盤空頭濾網（大盤全程下跌低於均線 -> 應阻止所有開新倉）
+    bear_dates = pd.bdate_range("2025-01-02", periods=90)
+    stock_df = generate_synthetic_ohlcv(days=90, start_price=100.0, drift=0.002, seed=19)
+    stock_df.index = bear_dates
+    bear_taiex = pd.DataFrame(
+        {"Close": np.linspace(22000.0, 17000.0, 90)},
+        index=bear_dates,
+    )
+    always_buy = pd.Series(1, index=bear_dates, dtype=int)
+    cfg_mf = BacktestConfig(use_market_filter=True, market_ma_window=20)
+    res_mf = run_backtest(stock_df, always_buy, symbol="2330", strategy_id="ma_trend", cfg=cfg_mf, market_df=bear_taiex)
+    assert res_mf.metrics["market_filter_active"] is True
+    # 均線暖機後（第 20 天起）大盤在均線下方，不得再進場
+    assert res_mf.equity_df["Position"].iloc[25:].sum() == 0
+    print("[PASS] test_price_limits_and_market_filter")
+
+
+def test_strategy_pk_and_walk_forward() -> None:
+    df = generate_synthetic_ohlcv(days=360, start_price=150.0, drift=0.0007, seed=77)
+    ind = compute_indicators(df)
+    pk_df = compare_all_strategies(ind, symbol="0050", cfg=BacktestConfig())
+    assert len(pk_df) == 6  # 5 大策略 + 1 買進持有基準
+    assert "buy_hold" in set(pk_df["策略代號"])
+
+    wf_df, wf_meta = walk_forward_optimize(
+        ohlcv=df,
+        symbol="0050",
+        strategy_id="etf_range",
+        base_cfg=BacktestConfig(),
+        train_ratio=0.70,
+        stop_losses=[0.05, 0.10],
+        take_profits=[0.20],
+        ma_shorts=[5],
+        ma_mids=[20],
+    )
+    assert "error" not in wf_meta
+    assert len(wf_df) == 2
+    assert "穩健度評語" in wf_df.columns
+    print("[PASS] test_strategy_pk_and_walk_forward")
+
+
 def test_cli_parser() -> None:
     parser = cli_runner.build_parser()
     help_text = parser.format_help()
@@ -233,8 +314,10 @@ def main() -> int:
     test_scanner_excel_and_optimizer()
     test_high_price_odd_lot_and_cooldown()
     test_scanner_failed_tracking_and_cli_offline()
+    test_price_limits_and_market_filter()
+    test_strategy_pk_and_walk_forward()
     test_cli_parser()
-    print("\nALL 9 QUANT UNIT TESTS PASSED!")
+    print("\nALL 11 QUANT UNIT TESTS PASSED!")
     return 0
 
 

@@ -12,7 +12,11 @@
 from __future__ import annotations
 
 from io import BytesIO
+import os
+from pathlib import Path
 import sys
+import tempfile
+import time
 
 import numpy as np
 import openpyxl
@@ -29,7 +33,12 @@ from backtester import (
 )
 import cli_runner
 from config import CostConfig, is_etf_symbol
-from data_loader import clean_ohlcv_dataframe, generate_synthetic_ohlcv
+from data_loader import (
+    clean_ohlcv_dataframe,
+    clear_today_cache,
+    generate_synthetic_ohlcv,
+    prune_old_cache,
+)
 from scanner import dataframe_to_excel_bytes, scan_watchlist
 from strategy_engine import IndicatorParams, compute_indicators, compute_taiwan_kd, generate_strategy_signals
 
@@ -296,6 +305,34 @@ def test_strategy_pk_and_walk_forward() -> None:
     print("[PASS] test_strategy_pk_and_walk_forward")
 
 
+def test_cache_clear_and_prune() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        ohlcv_dir = root / "ohlcv"
+        ohlcv_dir.mkdir(parents=True)
+        old_f = ohlcv_dir / "2330_3y_20250101.csv"
+        newer_f = ohlcv_dir / "2330_3y_20251201.csv"
+        old_f.write_text("old", encoding="utf-8")
+        newer_f.write_text("newer", encoding="utf-8")
+        # 設為 30 天前與 10 天前：應刪除最舊 1 份，但永遠保留最新 1 份作為離線備援
+        now = time.time()
+        os.utime(old_f, (now - 30 * 86400, now - 30 * 86400))
+        os.utime(newer_f, (now - 10 * 86400, now - 10 * 86400))
+
+        removed = prune_old_cache(keep_days=7, cache_root=root)
+        assert removed == 1
+        assert not old_f.exists() and newer_f.exists()
+
+        # 測試 clear_today_cache 只清除今日檔案
+        from data_loader import _today_tag
+        today_f = ohlcv_dir / f"2330_3y_{_today_tag()}.csv"
+        today_f.write_text("today", encoding="utf-8")
+        cleared = clear_today_cache(cache_root=root)
+        assert cleared == 1
+        assert not today_f.exists() and newer_f.exists()
+    print("[PASS] test_cache_clear_and_prune")
+
+
 def test_cli_parser() -> None:
     parser = cli_runner.build_parser()
     help_text = parser.format_help()
@@ -316,8 +353,9 @@ def main() -> int:
     test_scanner_failed_tracking_and_cli_offline()
     test_price_limits_and_market_filter()
     test_strategy_pk_and_walk_forward()
+    test_cache_clear_and_prune()
     test_cli_parser()
-    print("\nALL 11 QUANT UNIT TESTS PASSED!")
+    print("\nALL 12 QUANT UNIT TESTS PASSED!")
     return 0
 
 

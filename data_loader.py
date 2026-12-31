@@ -51,15 +51,85 @@ def _build_http_session() -> requests.Session:
 
 
 _HTTP = _build_http_session()
-
-
-def _ensure_cache_dir() -> Path:
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    return CACHE_DIR
+_PRUNED_ONCE = False
 
 
 def _today_tag() -> str:
     return datetime.now(TZ_TW).strftime("%Y%m%d")
+
+
+def prune_old_cache(keep_days: int = 7, cache_root: Path | None = None) -> int:
+    """清理超過 keep_days 天的舊快取檔，同時每檔／每類永遠保留最新 1 份作為離線備援。"""
+    root = cache_root or CACHE_DIR
+    if not root.is_dir():
+        return 0
+    cutoff_ts = time.time() - max(1, int(keep_days)) * 86400
+    removed = 0
+
+    # 1) ohlcv 子目錄：依標的群組（如 2330_3y / TAIEX_3y）永遠保留最新 1 份
+    ohlcv_dir = root / "ohlcv"
+    if ohlcv_dir.is_dir():
+        groups: dict[str, list[Path]] = {}
+        for p in ohlcv_dir.glob("*.csv"):
+            parts = p.stem.split("_")
+            grp = "_".join(parts[:-1]) if len(parts) >= 2 else p.stem
+            groups.setdefault(grp, []).append(p)
+        for files in groups.values():
+            files.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+            for old_f in files[1:]:
+                if old_f.stat().st_mtime < cutoff_ts:
+                    try:
+                        old_f.unlink()
+                        removed += 1
+                    except Exception:
+                        pass
+
+    # 2) t86 單日與根目錄彙整快取：依前綴群組保留最新 1 份
+    for folder, patterns in (
+        (root / "t86", ("t86_*.csv",)),
+        (root, ("tw_fundamentals_*.csv", "tw_names_*.json", "t86_summary_*.csv")),
+    ):
+        if not folder.is_dir():
+            continue
+        for pat in patterns:
+            files = sorted(folder.glob(pat), key=lambda x: x.stat().st_mtime, reverse=True)
+            for old_f in files[1:]:
+                if old_f.stat().st_mtime < cutoff_ts:
+                    try:
+                        old_f.unlink()
+                        removed += 1
+                    except Exception:
+                        pass
+    return removed
+
+
+def clear_today_cache(cache_root: Path | None = None) -> int:
+    """清除今日日期標記的快取檔（保留歷史舊快取作為離線備援），讓下一輪查詢重新抓取最新資料。"""
+    root = cache_root or CACHE_DIR
+    if not root.is_dir():
+        return 0
+    tag = _today_tag()
+    removed = 0
+    for p in root.rglob(f"*{tag}.*"):
+        if p.is_file():
+            try:
+                p.unlink()
+                removed += 1
+            except Exception:
+                pass
+    return removed
+
+
+def _ensure_cache_dir() -> Path:
+    global _PRUNED_ONCE
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    if not _PRUNED_ONCE:
+        _PRUNED_ONCE = True
+        try:
+            prune_old_cache(keep_days=7)
+        except Exception:
+            pass
+    return CACHE_DIR
 
 
 def _parse_float(val: Any) -> float:

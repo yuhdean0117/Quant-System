@@ -27,7 +27,12 @@ from config import (
     get_system_version,
     is_etf_symbol,
 )
-from data_loader import fetch_price_history, fetch_taiex_history, generate_synthetic_ohlcv
+from data_loader import (
+    clear_today_cache,
+    fetch_price_history,
+    fetch_taiex_history,
+    generate_synthetic_ohlcv,
+)
 from scanner import SCAN_PROFILES, dataframe_to_excel_bytes, scan_watchlist
 from strategy_engine import (
     FactorWeights,
@@ -60,13 +65,13 @@ BEGINNER_STRATEGY_LABELS: dict[str, str] = {
 @st.cache_data(ttl=1800, show_spinner=False)
 def _cached_price_history(symbol: str, years: int, force_key: int) -> tuple[pd.DataFrame, str]:
     _ = force_key
-    return fetch_price_history(symbol, years=years, force_refresh=(force_key > 0))
+    return fetch_price_history(symbol, years=years, force_refresh=False)
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def _cached_taiex_history(years: int, force_key: int) -> pd.DataFrame:
     _ = force_key
-    return fetch_taiex_history(years=years, force_refresh=(force_key > 0))
+    return fetch_taiex_history(years=years, force_refresh=False)
 
 
 def _load_symbol_data(symbol: str, years: int, offline_demo: bool, force_key: int) -> tuple[pd.DataFrame, str]:
@@ -220,9 +225,10 @@ with st.sidebar:
         )
 
     if st.button("重新抓取最新市場資料", icon=":material/refresh:", width="stretch"):
+        cleared = clear_today_cache()
         st.session_state["quant_refresh_counter"] += 1
         st.cache_data.clear()
-        st.toast("已清除快取，下次掃描或回測將重新抓取最新資料。")
+        st.toast(f"已清除今日快取（{cleared} 個檔案），下次查詢將重新抓取最新資料並恢復快取加速。")
 
     st.divider()
     st.caption(f"系統版本：v{APP_VERSION}｜免責聲明：本工具僅供量化研究與歷史模擬驗證，不構成投資建議。")
@@ -350,7 +356,7 @@ with tab_scan:
                 years=int(scan_years),
                 include_chips=inc_chips,
                 include_fundamentals=inc_fund,
-                force_refresh=(st.session_state["quant_refresh_counter"] > 0),
+                force_refresh=False,
                 progress_cb=_cb,
                 custom_price_map=mock_map,
                 failed_out=failed_codes,
@@ -845,7 +851,7 @@ with tab_etf:
                     years=1,
                     include_chips=True,
                     include_fundamentals=True,
-                    force_refresh=(st.session_state["quant_refresh_counter"] > 0),
+                    force_refresh=False,
                     custom_price_map=mock_map,
                 )
 
